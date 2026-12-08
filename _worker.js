@@ -157,10 +157,26 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    // 非 /md5 路径交还给静态资源（Pages 高级模式必须这样转发）
+    // 非 /md5 路径：静态资源优先；.md5 后缀在文件缺失时自动现算
     if (!/^\/md5(\/|$)/.test(url.pathname)) {
-      if (env && env.ASSETS) return env.ASSETS.fetch(request);
-      return text("Not Found", 404);
+      const isMd5Path = url.pathname.toLowerCase().endsWith(".md5");
+      if (!env || !env.ASSETS) {
+        if (!isMd5Path) return text("Not Found", 404);
+        return this.fetch(new Request(url.origin + "/md5" + url.pathname.slice(0, -4), request), env);
+      }
+
+      const res = await env.ASSETS.fetch(request);
+      if (!isMd5Path) return res;
+
+      const ctype = (res.headers.get("content-type") || "").toLowerCase();
+      // 仓库里真实存在 .md5 文件，直接返回
+      if (res.ok && !ctype.includes("text/html")) return res;
+
+      // 不存在：去掉 .md5 现算，先试 /name（pg.jar.md5 这种），再试 /name.json（fun.md5 这种）
+      const base = url.pathname.slice(0, -4);
+      let r = await this.fetch(new Request(url.origin + "/md5" + base + url.search, request), env);
+      if (r.status !== 404) return r;
+      return this.fetch(new Request(url.origin + "/md5" + base + ".json" + url.search, request), env);
     }
 
     if (request.method !== "GET" && request.method !== "HEAD") {
@@ -209,12 +225,14 @@ export default {
       url.searchParams.get("format") === "json" ||
       (request.headers.get("accept") || "").includes("application/json");
 
+    const noCache = url.searchParams.get("nocache") === "1";
+
     const cacheKey = new Request(
       `${url.origin}/__md5cache?target=${encodeURIComponent(srcUrl)}`,
       { method: "GET" }
     );
 
-    if (edgeCache) {
+    if (edgeCache && !noCache) {
       const hit = await edgeCache.match(cacheKey);
       if (hit) {
         const payload = await hit.json();
@@ -240,6 +258,17 @@ export default {
       if (!res.ok) {
         return json({ ok: false, error: "source_not_found", status: res.status, target: srcUrl }, 404);
       }
+      // 站点开了单页回落（SPA）时，不存在的路径也会返回 200 + index.html，
+      // 这里拦掉，免得把首页的哈希当成目标文件的哈希返回
+      const ctype = (res.headers.get("content-type") || "").toLowerCase();
+      const tpath = new URL(srcUrl).pathname.toLowerCase();
+      const htmlTarget = tpath.endsWith(".html") || tpath.endsWith(".htm") || tpath.endsWith("/");
+      if (ctype.includes("text/html") && !htmlTarget) {
+        return json(
+          { ok: false, error: "source_not_found", hint: "目标返回 HTML（疑似站点回落页），文件可能不存在", target: srcUrl },
+          404
+        );
+      }
       const len = Number(res.headers.get("content-length") || 0);
       if (len > MAX_BYTES) {
         return json({ ok: false, error: "file_too_large", size: len, limit: MAX_BYTES }, 413);
@@ -255,7 +284,7 @@ export default {
 
     const payload = { ok: true, file: srcUrl, md5, size, source, cached: false };
 
-    if (edgeCache) {
+    if (edgeCache && !noCache) {
       const toCache = new Response(JSON.stringify(payload), {
         headers: { "content-type": "application/json; charset=utf-8" },
       });
